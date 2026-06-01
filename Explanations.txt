@@ -1,0 +1,231 @@
+ Difference between product-qa-agent and new-qa-agent: 
+
+ Here's the comparison:
+
+  ┌─────────────────────┬───────────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────────────────────────┐
+  │                     │                           product-qa-agent                            │                              new_qa_agent                               │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Orchestration       │ LangGraph (state machine with conditional routing)                    │ Plain Python (linear pipeline)                                          │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Pipeline steps      │ Classify → Retrieve → Grade → Generate → Grounding check → Format     │ Retrieve → Generate                                                     │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Hallucination guard │ Yes (dedicated grounding check node, regenerates if fails)            │ Partial (system prompt instructs Claude to refuse, but no verification) │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Document grading    │ Yes (LLM scores each chunk for relevance before generation)           │ No                                                                      │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Query rewrite       │ Yes (retries retrieval with rephrased query if <2 relevant docs)      │ No                                                                      │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Observability       │ Custom @trace decorator, /metrics, /traces/{id} endpoints             │ Latency tracking only                                                   │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Evaluation pipeline │ Yes (scripts/evaluate.py, faithfulness/relevance/completeness scores) │ No                                                                      │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Code size           │ ~1000 lines across many modules                                       │ ~500 lines, 5 files                                                     │
+  ├─────────────────────┼───────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Complexity          │ High — many moving parts                                              │ Low — easy to follow end to end                                         │
+  └─────────────────────┴───────────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────────────────────────┘
+
+  ---
+  Recommendation: product-qa-agent
+
+  Present this one. Here's why:
+
+  - The grounding check + document grading show you've thought about failure modes, not just the happy path
+  - LangGraph signals you understand agent architecture patterns, not just prompt chaining
+  - The evaluation pipeline is the biggest differentiator — most candidates skip this entirely, and it's the first thing senior engineers ask about ("how do you know it works?")
+  - The observability layer shows production mindset
+
+  The new_qa_agent reads like a first draft — it works, but there's nothing to discuss beyond "I retrieve chunks and call Claude." The product-qa-agent gives you 20 minutes of interesting conversation.
+
+  The one risk: make sure you can explain every piece confidently. If an interviewer asks "walk me through what happens in grade_documents" you need a clean answer — which you're building now.
+
+
+
+❯ Where is the code for classify, retrieve, grade, generate, grounding, format ?
+
+⏺ All in two files you've already seen:
+
+  - src/agent/nodes.py — the actual logic for each step (the functions)
+  - src/agent/graph.py — wires them together with the branching conditions
+
+  ┌───────────────┬───────────────────┬──────────────┐
+  │     Step      │     Function      │     File     │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Classify      │ classify_query()  │ nodes.py:44  │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Retrieve      │ retrieve_docs()   │ nodes.py:66  │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Grade         │ grade_documents() │ nodes.py:74  │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Generate      │ generate()        │ nodes.py:121 │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Grounding     │ check_grounding() │ nodes.py:137 │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Regenerate    │ regenerate()      │ nodes.py:175 │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Rewrite query │ rewrite_query()   │ nodes.py:191 │
+  ├───────────────┼───────────────────┼──────────────┤
+  │ Format        │ format_output()   │ nodes.py:243 │
+  └───────────────┴───────────────────┴──────────────┘
+
+  The routing logic (what happens between steps) is in graph.py:
+  - route_after_classify() at line 35
+  - route_after_grading() at line 45
+  - route_after_grounding() at line 64
+
+
+  ❯ I won't lie, I don't understand at all how the whole things work. PLease help me with that
+
+⏺ Let me explain it from scratch, layer by layer.
+
+  ---
+  The core problem
+
+  You have documentation files (markdown). A user asks a question. You can't just dump all the docs into Claude — too long, too expensive. You need to find the relevant parts first, then answer from
+  those.
+
+  That's RAG: find relevant chunks → give them to the LLM → generate an answer.
+
+  ---
+  Step 1 — Ingestion (one-time setup)
+
+  When you ran python scripts/ingest.py:
+
+  1. Load — reads your .md files
+  2. Chunk — cuts each file into ~512 token pieces (a paragraph or two)
+  3. Embed — converts each chunk into a vector (a list of 384 numbers) using all-MiniLM-L6-v2. Semantically similar text → similar numbers
+  4. Store — saves those vectors + the original text in ChromaDB (a local database on disk)
+
+  After this, ChromaDB has 16 chunks, each with its vector fingerprint.
+
+  ---
+  Step 2 — At query time (the agent pipeline)
+
+  When you ask "What are the rate limits?":
+
+  1. CLASSIFY   → Is this a product question, a greeting, or off-topic?
+                 → "product" → continue
+
+  2. RETRIEVE   → Embed your question into a vector
+                 → Ask ChromaDB: "which of your 16 chunks are closest to this vector?"
+                 → Returns top 5 most similar chunks
+
+  3. GRADE      → For each of those 5 chunks, Claude reads it and asks:
+                 "Is this actually relevant to the question?"
+                 → Filters out noise
+
+  4. GENERATE   → Claude reads the relevant chunks + your question
+                 → Writes an answer based only on those chunks
+
+  5. GROUNDING  → A second Claude call reads the answer and the chunks and asks:
+                 "Did the answer make up anything not in the docs?"
+                 → If yes → regenerate with a stricter prompt
+
+  6. FORMAT     → Return answer + source filenames + trace metadata
+
+  ---
+  The key insight
+
+  Claude never "knows" your docs from training. Every answer is built live from chunks retrieved from ChromaDB. If the doc doesn't say it, Claude shouldn't say it either — that's what the grounding check
+  enforces.
+
+  ---
+  What LangGraph does
+
+  All those steps (classify, retrieve, grade…) are nodes in a graph. LangGraph wires them together with conditional edges:
+
+  - After grading: if enough relevant docs → generate. If not → rewrite the query and try again
+  - After grounding check: if grounded → return. If not → regenerate
+
+  Without LangGraph you'd write this as a messy chain of if/else. The graph makes the branching explicit and each node independently testable.
+
+  ---
+  Want me to walk through any specific step in more detail?
+
+
+  Here's a full breakdown of the project:
+
+  ---
+  What It Is
+
+  A RAG-based Q&A agent for product documentation. A user asks a question → the system fetches relevant docs from a vector store → Claude generates a grounded, cited answer. Built around "Nexus API"
+  sample docs as the product.
+
+  ---
+  The Two Main Flows
+
+  1. Ingestion (offline, one-time setup)
+
+  Raw files (md/pdf/txt)
+    └─► loader.py         — reads file content
+    └─► chunker.py        — splits into 512-token chunks, 50-token overlap
+                             (recursive: splits on \n\n → \n → ". " → " ")
+    └─► embedder.py       — encodes with sentence-transformers (all-MiniLM-L6-v2)
+                             + upserts into ChromaDB (cosine similarity)
+
+  Run via scripts/ingest.py or via the POST /ingest API endpoint.
+
+  ---
+  2. Query-time (the agent graph)
+
+  This is a LangGraph state machine. Every step reads from and writes to a shared AgentState dict.
+
+  User query
+    └─► classify_query      — Claude decides: "product" / "greeting" / "off_topic"
+          │
+          ├─ greeting     → fixed friendly message → END
+          ├─ off_topic    → polite redirect → END
+          └─ product ──►
+                retrieve_docs     — embed query → ChromaDB top-5 cosine search
+                grade_documents   — Claude scores each chunk: relevant or not?
+                  │
+                  ├─ <2 relevant + retries left → rewrite_query (Claude rephrases)
+                  │                                └─► retrieve_docs (retry loop)
+                  └─ ≥2 relevant ──►
+                        generate          — Claude answers using only context
+                        check_grounding   — Claude checks: any unsupported claims?
+                          │
+                          ├─ not grounded → regenerate (stricter prompt) → format_output
+                          └─ grounded    → format_output → END
+
+  ---
+  Module Map
+
+  ┌────────────────────┬───────────────────────────────────┬───────────────────────────────────────────────────────────────┐
+  │       Layer        │               Files               │                        Responsibility                         │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/config.py      │ Settings                          │ All env vars / knobs in one place (Pydantic Settings)         │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/ingestion/     │ loader, chunker, embedder         │ Offline doc processing pipeline                               │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/retrieval/     │ retriever, context_builder        │ ChromaDB search + formatting for prompts                      │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/llm/           │ client, prompts                   │ Thin Anthropic SDK wrapper + all system prompts               │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/agent/         │ state, graph, nodes               │ LangGraph orchestration — the heart of the agent              │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/api/           │ main, routes, schemas, middleware │ FastAPI HTTP layer (/ask, /ingest, /health, /metrics)         │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/observability/ │ tracer, metrics                   │ @trace decorator records latency + state diffs per node       │
+  ├────────────────────┼───────────────────────────────────┼───────────────────────────────────────────────────────────────┤
+  │ src/evaluation/    │ dataset, evaluator, runner        │ Offline eval pipeline (faithfulness, relevance, completeness) │
+  └────────────────────┴───────────────────────────────────┴───────────────────────────────────────────────────────────────┘
+
+  ---
+  Key Design Choices
+
+  - LLM is called 4–5 times per query — once to classify, once per doc to grade, once to generate, once to check grounding. Each is a separate focused call.
+  - Hallucination guard is a second LLM call after generation — if it fails, the agent regenerates with a stricter "only say what's in the docs" prompt.
+  - Query rewrite retries retrieval up to once (max_query_rewrites=1) when fewer than 2 docs pass grading.
+  - Embeddings are local (sentence-transformers, no API key), LLM calls go to Anthropic Claude Sonnet.
+  - @trace decorator wraps every node — captures timing, which state keys changed, and errors — stored in-memory and exposed via /traces/{trace_id}.
+  - No LangChain — direct Anthropic SDK with retry logic via tenacity.
+
+  ---
+  Running It
+
+  1. scripts/ingest.py — load data/sample_docs/ into ChromaDB
+  2. uvicorn src.api.main:app — start the API
+  3. POST /ask {"question": "..."} — query the agent
+  4. scripts/evaluate.py — run the eval suite
+  5. scripts/demo.py — interactive CLI demo
+
